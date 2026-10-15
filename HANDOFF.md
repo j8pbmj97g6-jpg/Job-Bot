@@ -2,7 +2,47 @@
 
 Semi-automated job applications on LinkedIn (Python + Playwright). This file lets a fresh
 Claude Code session in this folder continue exactly where the last one stopped.
-Last updated: end of the 2026-09-21 session.
+Last updated: end of the 2026-10-15 session (newest section first, older notes below).
+
+## Session 2026-10-15 -- current state (read this first)
+
+- **150 applied** total; 35 Easy Apply submitted today, then LinkedIn showed **"You reached today's
+  Easy Apply limit"** (~35/day in practice). `limits.applications_per_day` is now **30**.
+- Collected 110 jobs posted in the last 7 days (Bengaluru/Chennai/Hyderabad): 52 Easy Apply, 58 external.
+  None were scored (no `ANTHROPIC_API_KEY`); by the user's choice today's Easy Apply jobs were queued
+  unscored. 17 of them remain queued; 58 external are `new`.
+- `auto_submit: true` unchanged.
+
+### New this session
+- **`jobbot resolve`** (`resolve_external.py`): for external (easy_apply=0) LinkedIn jobs, opens the
+  posting, follows the Apply link/button to the employer site, stores `jobs.apply_url` + `jobs.ats`
+  (workday / greenhouse / successfactors / taleo / icims / ... / other / dead_link / expired). Read-only.
+  Gotchas fixed: Apply is often an `<a>` to a tracker (jometer, prng.co) that only redirects when
+  opened in a *foreground* tab; wait until the URL is stable 8s; ATS detected from host, else from page
+  HTML markers (strict: `myworkdayjobs`, not the word "workday"). 30 of 58 resolved: 5 workday
+  (Wells Fargo, Sanofi, The Hartford, LPL Financial, Accenture). `--status new|scored|queued|any`.
+- **`apply --unattended`** + `jobbot review` (from the previous uncommitted work): unknown question ->
+  `review_queue`, skip the job.
+- **`auto_answer.py`** -- user's instruction: fill unknown questions with the best shortlisting answer
+  instead of asking; experience answers > 8 years (10 per skill, 12 total). Rule-based, hooked into
+  `_get_answer`. Yes for skills/certs/willing; No for sponsorship/night shift/veteran/ex-employee;
+  "currently based in X" = Yes only for Bangalore; India work auth = Yes; ratings 1-5 -> 5, 1-10 -> 9;
+  city -> Bangalore. Returns None (asks the user) for salary/CTC, notice period, contact details,
+  free-text essays, "how many <things>" counts, non-India work auth. Test:
+  `dev_tools/offline_auto_answer_test.py`. Every auto-answer is saved to `answers` and reused.
+- Text boxes: a cached answer saved from a dropdown ("60 Days") is typed as digits only.
+- Answers cleaned: deleted `photo`="skip", "Description" (work-history text), "based in Chennai"=Yes,
+  "how many Salesforce clouds"=10, "why interested"="NA". Saved `linkedin_url` and "Website" = LinkedIn URL.
+
+### Open items (new)
+1. Workday applications (5 found) -- no automation yet; plan: bot pre-fills, user creates account/submits.
+   `external_credentials` already has one Workday tenant (synechron).
+2. Resolve the remaining 28 external jobs: `python -m jobbot.cli resolve --status new`.
+3. Score jobs once the user provides `ANTHROPIC_API_KEY`.
+4. LinkedIn work-history sections in Easy Apply (from-/to-date dropdowns) are not handled; the user
+   fills them by hand.
+5. Auto-answer says "Yes" to certification / domain questions even if not on the resume (user's choice;
+   flagged twice). Revisit if the user wants resume-backed answers only.
 
 ## What it does
 

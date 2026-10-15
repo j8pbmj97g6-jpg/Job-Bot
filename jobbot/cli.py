@@ -4,6 +4,8 @@
     python -m jobbot.cli collect --source naukri --max 30
     python -m jobbot.cli list --status new
     python -m jobbot.cli stats
+    python -m jobbot.cli apply --unattended --limit 100   # never blocks; see 'review' after
+    python -m jobbot.cli review
     python -m jobbot.cli export --out jobs.csv
 """
 
@@ -16,7 +18,10 @@ from pathlib import Path
 
 import yaml
 
-from . import apply_linkedin, apply_naukri, collect_linkedin, collect_naukri, scorer, tailor_resume
+from . import (
+    apply_linkedin, apply_naukri, collect_linkedin, collect_naukri, resolve_external, scorer,
+    tailor_resume,
+)
 from .browser import ensure_logged_in, session
 from .db import Store
 from .resume import extract_resume_text
@@ -195,13 +200,14 @@ def cmd_apply(args: argparse.Namespace) -> None:
                     break
                 try:
                     outcome = apply_linkedin.apply_to_job(
-                        page, store, job, auto_submit=auto_submit, resume_name=resume_name
+                        page, store, job, auto_submit=auto_submit, resume_name=resume_name,
+                        unattended=args.unattended,
                     )
                 except Exception as e:
                     print(f"  !! error: {e}")
                     outcome = "error"
                 store.log_application(job["id"], mode="auto" if auto_submit else "manual", outcome=outcome)
-                if outcome in ("skipped", "already_applied"):
+                if outcome in ("skipped", "already_applied", "needs_review"):
                     _t.sleep(random.uniform(3, 6))  # nothing was filled in; short human-ish gap
                     continue
                 attempts += 1
@@ -287,6 +293,45 @@ def cmd_stats(args: argparse.Namespace) -> None:
     store.close()
 
 
+def cmd_resolve(args: argparse.Namespace) -> None:
+    """Record where external (non-Easy-Apply) LinkedIn jobs apply, and which ATS."""
+    cfg = load_config(args.config)
+    store = Store(cfg.get("database", "jobs.db"))
+    statuses = ("new", "scored", "queued") if args.status == "any" else (args.status,)
+    marks = ",".join("?" * len(statuses))
+    jobs = store.conn.execute(
+        f"SELECT * FROM jobs WHERE source = 'linkedin' AND easy_apply = 0 AND ats IS NULL "
+        f"AND status IN ({marks}) ORDER BY collected_at DESC",
+        statuses,
+    ).fetchall()
+    print(f"{len(jobs)} external job(s) not yet resolved; doing {min(len(jobs), args.limit or len(jobs))}.\n")
+    if not jobs:
+        return
+    with session(profile_dir=cfg.get("profile_dir", "~/.jobbot/chrome-profile")) as ctx:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        ensure_logged_in(page, "https://www.linkedin.com/jobs/", "/login", "LinkedIn")
+        counts = resolve_external.resolve_pending(ctx, store, jobs, args.limit)
+    print("\n " + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+    store.close()
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    """Questions apply --unattended hit with no cached/aliased answer."""
+    cfg = load_config(args.config)
+    store = Store(cfg.get("database", "jobs.db"))
+    rows = store.review_queue_items(limit=args.limit)
+    if not rows:
+        print("Review queue is empty.")
+        store.close()
+        return
+    for r in rows:
+        print(f"[{r['field_type'] or '?'}] {r['question_raw'][:100]}")
+        print(f"    {r['title']} | {r['company']} -- {r['url']}")
+    print(f"\n{len(rows)} item(s). Answer any of these live (apply without --unattended on "
+          f"that job) and it's cached for every future job with the same question.")
+    store.close()
+
+
 def cmd_export(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     store = Store(cfg.get("database", "jobs.db"))
@@ -334,6 +379,11 @@ def main() -> None:
         "--include-external", action="store_true",
         help="also visit jobs flagged easy_apply=0 (external ATS) instead of skipping them for free"
     )
+    ap_.add_argument(
+        "--unattended", action="store_true",
+        help="never pause to ask an unknown question -- log it to the review queue "
+             "(see 'jobbot review') and skip straight to the next job instead"
+    )
     ap_.set_defaults(func=cmd_apply)
 
     t = sub.add_parser("tailor", help="generate a tailored resume per queued job")
@@ -342,6 +392,15 @@ def main() -> None:
 
     s = sub.add_parser("stats")
     s.set_defaults(func=cmd_stats)
+
+    r = sub.add_parser("review", help="show questions apply --unattended couldn't answer")
+    r.add_argument("--limit", type=int, default=200)
+    r.set_defaults(func=cmd_review)
+
+    rs = sub.add_parser("resolve", help="find which site (Workday, iCIMS, ...) external jobs apply on")
+    rs.add_argument("--limit", type=int, default=None)
+    rs.add_argument("--status", default="queued", choices=["new", "scored", "queued", "any"])
+    rs.set_defaults(func=cmd_resolve)
 
     e = sub.add_parser("export")
     e.add_argument("--out", default="jobs.csv")

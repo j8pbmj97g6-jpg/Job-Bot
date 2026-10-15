@@ -22,13 +22,24 @@ from pathlib import Path
 
 from playwright.sync_api import Page
 
-from . import question_matcher
+from . import auto_answer, question_matcher
 from .answer_aliases import canonicalize
 from .browser import pause
 from .db import Store
 from .selectors import LINKEDIN as S
 
 MAX_STEPS = 12  # circuit breaker so a stuck modal can't loop forever
+
+
+class _NeedsReview(Exception):
+    """Raised in unattended mode (apply --unattended) when a question has no
+    cached/aliased answer. Rather than pausing to ask, the question is
+    logged to the review_queue table and the WHOLE job is abandoned -- the
+    caller catches this and moves straight to the next job."""
+
+    def __init__(self, question: str):
+        self.question = question
+        super().__init__(question)
 
 # --- Diagnostics for "the Easy Apply window vanished" -----------------------
 # A timestamped log of what the bot itself did, an in-page log of what the page
@@ -272,7 +283,31 @@ def _await_answer(question: str, read_page, options: list[str] | None = None, ti
                 pass
 
 
-def _fill_field(_unused_page, container, question: str, store: Store) -> bool:
+def _get_answer(
+    question: str, read_page, store: Store, job_id: int | None, unattended: bool,
+    field_type: str, options: list[str] | None = None, page=None,
+):
+    """Wraps _await_answer. In unattended mode, skip the wait entirely --
+    note the question in review_queue and abandon this job (_NeedsReview)
+    instead of pausing to ask, so an unattended run never blocks."""
+    guessed = auto_answer.guess(question, field_type, options)
+    if guessed:
+        # Reported as a "terminal" answer so _fill_field fills it in itself.
+        print(f"    Auto-answered (best guess): \"{question[:70]}\" -> {guessed}", flush=True)
+        return guessed, "terminal"
+    if unattended:
+        if job_id is not None:
+            store.note_unanswered_question(job_id, question, field_type)
+        print(f"    Unattended: no saved answer for \"{question[:70]}\" -- "
+              f"noted for review, skipping this job.")
+        raise _NeedsReview(question)
+    return _await_answer(question, read_page, options=options, page=page)
+
+
+def _fill_field(
+    _unused_page, container, question: str, store: Store,
+    job_id: int | None = None, unattended: bool = False,
+) -> bool:
     """Fill one form element. Returns True if it was handled."""
     # Common questions (phone, email, expected salary, years of experience,
     # etc.) get looked up under a canonical key so an answer given once is
@@ -317,8 +352,9 @@ def _fill_field(_unused_page, container, question: str, store: Store) -> bool:
         if cached:
             answer = cached["answer"]
         else:
-            answer, source = _await_answer(
-                question, lambda: combo_in.input_value(timeout=2000), page=container.page
+            answer, source = _get_answer(
+                question, lambda: combo_in.input_value(timeout=2000),
+                store, job_id, unattended, "combobox", page=container.page,
             )
             if not answer:
                 return False
@@ -344,14 +380,21 @@ def _fill_field(_unused_page, container, question: str, store: Store) -> bool:
         if current:
             return True  # already prefilled by LinkedIn (e.g. from profile)
         if cached:
-            text_in.fill(cached["answer"])
+            value = cached["answer"]
+            # An answer first saved from a dropdown ("60 Days", "10 years")
+            # is rejected as "Invalid input" by number-only text boxes.
+            m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(days?|months?|years?|yrs?|lpa)\s*", value, re.I)
+            if m and cached["field_type"] != "text":
+                value = m.group(1)
+            text_in.fill(value)
             store.conn.execute(
                 "UPDATE answers SET times_used = times_used + 1 WHERE id = ?", (cached["id"],)
             )
             store.conn.commit()
             return True
-        answer, source = _await_answer(
-            question, lambda: text_in.input_value(timeout=2000), page=container.page
+        answer, source = _get_answer(
+            question, lambda: text_in.input_value(timeout=2000),
+            store, job_id, unattended, "text", page=container.page,
         )
         if not answer:
             return False
@@ -388,13 +431,18 @@ def _fill_field(_unused_page, container, question: str, store: Store) -> bool:
             idx = select_in.evaluate("e => e.selectedIndex", timeout=2000)
             return options[idx].strip() if idx != start_idx and 0 <= idx < len(options) else ""
 
-        answer, source = _await_answer(question, read_select, options=options, page=container.page)
+        answer, source = _get_answer(
+            question, read_select, store, job_id, unattended, "select",
+            options=options, page=container.page,
+        )
         if not answer:
             return False
         if source == "terminal":
-            if answer not in options:
+            match = next((o for o in options if o.strip() == answer.strip()), None)
+            if match is None:
                 return False
-            select_in.select_option(label=answer)
+            answer = match.strip()
+            select_in.select_option(label=match)
         else:
             print(f"    Saved the option you chose in the browser: {answer}")
         store.put_answer(lookup_key, answer, "select", display_question=question)
@@ -427,7 +475,10 @@ def _fill_field(_unused_page, container, question: str, store: Store) -> bool:
                     return (labels[i] if i < len(labels) else "").strip()
             return ""
 
-        answer, source = _await_answer(question, read_radio, options=labels, page=container.page)
+        answer, source = _get_answer(
+            question, read_radio, store, job_id, unattended, "radio",
+            options=labels, page=container.page,
+        )
         if not answer:
             return False  # "" is a substring of every label -- never pick the first option by accident
         if source == "browser":
@@ -646,13 +697,21 @@ def _iterate_questions(root):
     return results
 
 
-def _handle_step(root, store: Store) -> None:
-    """Fill every visible question on the current modal step."""
+def _handle_step(root, store: Store, job_id: int | None = None, unattended: bool = False) -> None:
+    """Fill every visible question on the current modal step.
+
+    _NeedsReview is deliberately NOT caught here -- it must propagate all
+    the way up to the caller, which abandons the whole job and moves to the
+    next one. Every other exception is caught per-field as before, so one
+    unrelated field failure doesn't take the rest of the step down with it.
+    """
     for question, container in _iterate_questions(root):
         _note(f"handling question '{question[:60]}'")
         try:
-            _fill_field(root, container, question, store)
+            _fill_field(root, container, question, store, job_id, unattended)
             _note("  handled")
+        except _NeedsReview:
+            raise
         except Exception as e:
             _note(f"  failed: {str(e)[:80]}")
             print(f"    (couldn't auto-fill \"{question[:60]}\": {e})")
@@ -825,8 +884,14 @@ def _select_saved_resume(page: Page, name: str) -> str:
     return "not_a_resume_step"
 
 
-def apply_to_job(page: Page, store: Store, job, auto_submit: bool = False, resume_name: str | None = None) -> str:
-    """Returns one of: 'submitted', 'awaiting_review', 'already_applied', 'skipped', 'error'.
+def apply_to_job(
+    page: Page, store: Store, job, auto_submit: bool = False, resume_name: str | None = None,
+    unattended: bool = False,
+) -> str:
+    """Returns one of: 'submitted', 'awaiting_review', 'already_applied',
+    'skipped', 'error', or (unattended=True only) 'needs_review' -- a
+    question had no cached/aliased answer, was logged to review_queue, and
+    this job was abandoned rather than pausing to ask.
 
     Wraps the real work in a watcher that records page navigations / reloads /
     crashes for the whole application, for the failure diagnostics."""
@@ -847,7 +912,7 @@ def apply_to_job(page: Page, store: Store, job, auto_submit: bool = False, resum
         page.on(name, h)
         attached.append((name, h))
     try:
-        return _apply_to_job_impl(page, store, job, auto_submit, resume_name, events)
+        return _apply_to_job_impl(page, store, job, auto_submit, resume_name, events, unattended)
     finally:
         for name, h in attached:
             try:
@@ -857,7 +922,7 @@ def apply_to_job(page: Page, store: Store, job, auto_submit: bool = False, resum
 
 
 def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_name: str | None,
-                       events: list[str]) -> str:
+                       events: list[str], unattended: bool = False) -> str:
     print(f"\n--- {job['title']} | {job['company']} ---")
     _NOTES.clear()
     _NOTE_T0[0] = time.time()
@@ -972,17 +1037,26 @@ def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_
                 return "error"
         questions = _iterate_questions(root)
         print(f"  Step {step + 1}: {len(questions)} question(s) detected")
-        _handle_step(root, store)
+        try:
+            _handle_step(root, store, job["id"], unattended)
+        except _NeedsReview:
+            return "needs_review"
         pause(0.6, 1.4)
 
         err = _visible_in(root, S["error_feedback"]) or _visible(page, S["error_feedback"])
         if err:
-            print(f"  LinkedIn flagged a validation error: {err.inner_text()[:200]}")
+            err_text = err.inner_text()[:200]
+            print(f"  LinkedIn flagged a validation error: {err_text}")
             try:
                 page.screenshot(path="debug_validation_error.png", full_page=True)
                 print("  Saved a screenshot of the form to debug_validation_error.png.")
             except Exception:
                 pass
+            if unattended:
+                store.note_unanswered_question(job["id"], f"[validation error] {err_text}", "validation_error")
+                print("  Unattended: can't auto-correct a validation error -- noted for review, "
+                      "skipping this job.")
+                return "needs_review"
             if _await_correction(page, root, store):
                 _note("user corrected the rejected answer(s)")
             else:

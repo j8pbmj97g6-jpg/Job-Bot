@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS question_aliases (
     matched_key     TEXT,                       -- answers.question_key this means the same as, or NULL
     created_at      INTEGER NOT NULL
 );
+
+-- Questions the applier hit with no cached/aliased answer while running in
+-- unattended mode (apply --unattended): rather than pausing and waiting for
+-- you, it logs the question here and abandons that one job, moving straight
+-- to the next. Review with `jobbot review`, then either answer it once live
+-- (apply without --unattended on that job) so it's cached for next time, or
+-- ignore it.
+CREATE TABLE IF NOT EXISTS review_queue (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id          INTEGER NOT NULL REFERENCES jobs(id),
+    question_raw    TEXT NOT NULL,
+    field_type      TEXT,
+    noted_at        INTEGER NOT NULL
+);
 """
 
 
@@ -108,6 +122,12 @@ class Store:
         if "resume_path" not in cols:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN resume_path TEXT")
             self.conn.commit()
+        # Where an external (non-Easy-Apply) posting's Apply button leads, and
+        # which ATS that is -- filled by `jobbot resolve`.
+        for col in ("apply_url", "ats"):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
+                self.conn.commit()
 
     # ---------- jobs ----------
 
@@ -191,6 +211,12 @@ class Store:
         self.conn.execute("UPDATE jobs SET resume_path = ? WHERE id = ?", (path, job_id))
         self.conn.commit()
 
+    def set_apply_url(self, job_id: int, url: str | None, ats: str) -> None:
+        self.conn.execute(
+            "UPDATE jobs SET apply_url = ?, ats = ? WHERE id = ?", (url, ats, job_id)
+        )
+        self.conn.commit()
+
     def stats(self) -> dict[str, int]:
         rows = self.conn.execute(
             "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
@@ -262,6 +288,27 @@ class Store:
         candidate list for question_matcher's semantic matching."""
         return self.conn.execute(
             "SELECT question_key, question_raw FROM answers ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    # ---------- review queue (unattended-mode unanswered questions) ----------
+
+    def note_unanswered_question(self, job_id: int, question: str, field_type: str = "") -> None:
+        self.conn.execute(
+            "INSERT INTO review_queue (job_id, question_raw, field_type, noted_at) VALUES (?,?,?,?)",
+            (job_id, question, field_type, int(time.time())),
+        )
+        self.conn.commit()
+
+    def review_queue_items(self, limit: int = 200) -> list[sqlite3.Row]:
+        """Most recently noted first, joined with the job for context."""
+        return self.conn.execute(
+            """
+            SELECT rq.id, rq.question_raw, rq.field_type, rq.noted_at,
+                   j.id AS job_id, j.title, j.company, j.url
+            FROM review_queue rq JOIN jobs j ON j.id = rq.job_id
+            ORDER BY rq.noted_at DESC LIMIT ?
+            """,
             (limit,),
         ).fetchall()
 

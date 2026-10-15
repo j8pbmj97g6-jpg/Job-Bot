@@ -12,7 +12,7 @@ from playwright.sync_api import sync_playwright
 from jobbot import apply_linkedin as A
 from jobbot.db import Store
 
-QT = "How many years of work experience do you have with Tableau?"
+QT = "Name of your current employer?"
 QS = "What is your current employment status?"
 QR = "Are you willing to work night shifts?"
 
