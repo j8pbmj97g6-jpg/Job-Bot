@@ -19,7 +19,8 @@ from pathlib import Path
 import yaml
 
 from . import (
-    apply_linkedin, apply_naukri, collect_linkedin, collect_naukri, resolve_external, scorer,
+    apply_external, apply_linkedin, apply_naukri, collect_linkedin, collect_naukri, resolve_external,
+    scorer,
     tailor_resume,
 )
 from .browser import ensure_logged_in, session
@@ -315,6 +316,69 @@ def cmd_resolve(args: argparse.Namespace) -> None:
     store.close()
 
 
+def cmd_apply_external(args: argparse.Namespace) -> None:
+    """Fill (and where possible submit) applications on external career sites."""
+    import random
+    import time as _t
+
+    cfg = load_config(args.config)
+    store = Store(cfg.get("database", "jobs.db"))
+    if args.job:
+        jobs = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (args.job,)).fetchall()
+    else:
+        ats_filter = ""
+        params: list = []
+        if args.ats:
+            names = [a.strip() for a in args.ats.split(",") if a.strip()]
+            ats_filter = f" AND ats IN ({','.join('?' * len(names))})"
+            params = names
+        jobs = store.conn.execute(
+            "SELECT * FROM jobs WHERE source = 'linkedin' AND easy_apply = 0 "
+            "AND status IN ('new', 'scored', 'queued') "
+            "AND COALESCE(ats, '') NOT IN ('dead_link', 'expired', 'naukri')" + ats_filter +
+            " ORDER BY collected_at DESC",
+            params,
+        ).fetchall()
+    limit = args.limit or len(jobs)
+    applier = apply_external.ExternalApplier(store, cfg)
+    print(f"{len(jobs)} external job(s) eligible; going for {min(limit, len(jobs))}. "
+          f"auto-submit={applier.auto_submit}\n")
+    if not applier.password:
+        print("No shared account saved in external_credentials -- sign-up pages will be left to you.\n")
+
+    done = 0
+    with session(profile_dir=cfg.get("profile_dir", "~/.jobbot/chrome-profile")) as ctx:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        ensure_logged_in(page, "https://www.linkedin.com/jobs/", "/login", "LinkedIn")
+        for job in jobs:
+            if done >= limit:
+                break
+            print(f"--- {job['title']} | {job['company']} ---")
+            if not job["apply_url"]:
+                url, ats, note = resolve_external.resolve_one(ctx, page, job)
+                store.set_apply_url(job["id"], url, ats)
+                print(f"    Resolved: [{ats}] {(url or note)[:90]}")
+                if not url or ats in ("dead_link", "expired"):
+                    continue
+                job = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job["id"],)).fetchone()
+            done += 1
+            try:
+                outcome = applier.apply(ctx, job)
+            except Exception as e:
+                print(f"  !! error: {str(e)[:160]}")
+                outcome = "error"
+            store.log_application(job["id"], f"external:{job['ats']}", outcome)
+            print(f"  -> {outcome}\n")
+            # Close this job's tabs; keep the LinkedIn tab.
+            for p in ctx.pages[1:]:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+            _t.sleep(random.uniform(8, 15))
+    store.close()
+
+
 def cmd_review(args: argparse.Namespace) -> None:
     """Questions apply --unattended hit with no cached/aliased answer."""
     cfg = load_config(args.config)
@@ -401,6 +465,12 @@ def main() -> None:
     rs.add_argument("--limit", type=int, default=None)
     rs.add_argument("--status", default="queued", choices=["new", "scored", "queued", "any"])
     rs.set_defaults(func=cmd_resolve)
+
+    ax = sub.add_parser("apply-external", help="fill applications on external career sites (any ATS)")
+    ax.add_argument("--limit", type=int, default=None)
+    ax.add_argument("--ats", default=None, help="comma list, e.g. greenhouse,workday")
+    ax.add_argument("--job", type=int, default=None, help="one job id")
+    ax.set_defaults(func=cmd_apply_external)
 
     e = sub.add_parser("export")
     e.add_argument("--out", default="jobs.csv")
