@@ -309,6 +309,11 @@ def _fill_field(
     job_id: int | None = None, unattended: bool = False,
 ) -> bool:
     """Fill one form element. Returns True if it was handled."""
+    # LinkedIn's work-history / education blocks (from the resume parse) have
+    # generic labels like "Description"; their prefilled text is not an
+    # answer to reuse anywhere else. Leave them to LinkedIn / the user.
+    if question.strip().rstrip("*").strip().lower() in ("description",):
+        return True
     # Common questions (phone, email, expected salary, years of experience,
     # etc.) get looked up under a canonical key so an answer given once is
     # reused regardless of how a particular company phrases the question.
@@ -415,6 +420,14 @@ def _fill_field(
             return True  # site chrome, never a question -- changing it reloads the page
         if cached and cached["answer"] in options:
             select_in.select_option(label=cached["answer"])
+            return True
+        real = [i for i, o in enumerate(options)
+                if o.strip() and not re.match(r"(select|choose)\b", o.strip(), re.I)]
+        if len(options) > 1 and len(real) == 1:
+            # Blank / "Select an option" placeholder plus one real choice (e.g.
+            # the only saved email address) -- nothing to decide.
+            select_in.select_option(index=real[0])
+            store.put_answer(lookup_key, options[real[0]].strip(), "select", display_question=question)
             return True
         if len(options) == 1:
             # Only one possible choice (e.g. a single saved email address) --

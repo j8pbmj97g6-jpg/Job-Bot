@@ -457,8 +457,11 @@ class ExternalApplier:
             open_pages = [p for p in ctx.pages if not p.is_closed()]
             if not open_pages:
                 return "left_open"
-            if page.is_closed():
+            if page.is_closed() or page is not open_pages[-1]:
+                # Apply / Next often opens the form in a new tab -- follow it.
                 page = open_pages[-1]
+                page.bring_to_front()
+                last_sig = None
             if self._confirmed(page):
                 print("    Application confirmed by the site.")
                 return "submitted"
@@ -502,6 +505,11 @@ class ExternalApplier:
             if nxt is not None:
                 nxt.click(timeout=8000)
                 page.wait_for_timeout(4000)
+            elif sub is not None and stats["fields"] < 2 and APPLY_RE.search(
+                    (sub.inner_text(timeout=2000) or "").strip()):
+                print("    Clicking Apply to open the application.")
+                sub.click(timeout=8000)
+                page.wait_for_timeout(5000)
             elif sub is not None and self.auto_submit and not self._has_captcha(page):
                 print("    Submitting.")
                 sub.click(timeout=8000)

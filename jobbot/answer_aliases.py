@@ -38,6 +38,8 @@ _PATTERNS: list[tuple[str, str]] = [
     # "what is your notice period?" text question (would type "No" there).
     (r"(serving|currently).{0,30}notice\s*period", "serving_notice_period"),
     (r"notice\s*period", "notice_period"),
+    (r"how\s*soon\s*((can|could)\s*)?you\s*((can|could)\s*)?(join|start)|joining\s*time|days\s*to\s*join|earliest\s*(joining|start)\s*date",
+     "notice_period"),
     (r"(are you|willing)\s*(to)?\s*relocat", "willing_to_relocate"),
     # Only visa/sponsorship questions share a key. "Are you authorized to work
     # in <country>?" is deliberately NOT aliased: its answer is the opposite of

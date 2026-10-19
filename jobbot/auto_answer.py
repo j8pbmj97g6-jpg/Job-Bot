@@ -23,7 +23,8 @@ _NEVER = re.compile(
     r"reference|referr|cover letter|why |describe|tell us|explain|summary)\b",
     re.I,
 )
-_EXPERIENCE = re.compile(r"\b(years?|yrs?|experience|how long)\b", re.I)
+# "experince", "experiance", "exp." -- forms misspell it often
+_EXPERIENCE = re.compile(r"\b(years?|yrs?|exp[ei]r[ie]?[ae]?nce?|exp\.?|how long)(?=\W|$)", re.I)
 _TOTAL = re.compile(r"\b(total|overall|professional|work experience|relevant experience|it experience|industry)\b", re.I)
 
 # Yes/No questions where "No" is the right/favourable answer.
@@ -81,6 +82,12 @@ def guess(question: str, field_type: str, options: list[str] | None = None) -> s
     real_opts = [o for o in opts if not re.match(r"(select|choose|--)", o, re.I)]
     yes, no = _yes_no(real_opts)
 
+    # US EEO veteran / disability lists with sentence-style options.
+    if re.search(r"\b(veteran|disabilit)", q, re.I) and real_opts and not (yes and no):
+        pick = next((o for o in real_opts if re.search(r"\bnot\b|\bno\b|don.?t have", o, re.I)
+                     and not _DECLINE.search(o)), None)
+        return pick or next((o for o in real_opts if _DECLINE.search(o)), None)
+
     # Demographic / EEO questions: decline if the form allows it, else ask.
     if _DEMOGRAPHIC.search(q):
         return next((o for o in real_opts if _DECLINE.search(o)), None)
@@ -95,17 +102,19 @@ def guess(question: str, field_type: str, options: list[str] | None = None) -> s
         # for the home city. ("Open to / willing to relocate to" stays Yes.)
         if re.search(r"\b(currently|presently)\s+(based|located|living|residing|staying)\b|\b(do you|you) (live|reside)\b", q, re.I):
             return yes if re.search(r"bangalore|bengaluru", q, re.I) else no
-        if re.search(r"\b(ctc|salary|notice)\b", q, re.I):
-            return None
+        if re.search(r"\b(ctc|salary|notice|join|joining|start date|immediately|immediate)\b", q, re.I):
+            return None  # availability / pay: the user decides
         return yes  # experience with X, certified, comfortable/willing, can you ...
 
     if _NEVER.search(q):
         return None
 
     # "Total years of experience" -> 12; "years of experience with Jira" -> 10.
-    total = re.search(r"\b(total|overall)\b", q, re.I) or (
-        _TOTAL.search(q) and not re.search(r"\b(with|in|using|on)\b", q, re.I)
-    )
+    # "Total experience in Enterprise SaaS" is about one area -> per-skill.
+    total = _TOTAL.search(q) and not re.search(r"\b(with|in|using|on|as)\b", q, re.I)
+    # Bare "Years of experience?" (no area named) also means the total.
+    total = total or re.fullmatch(
+        r"(how many\s+)?(years?|yrs?)( of)?( your)?( work| professional)? exp\w*\??\*?( do you have\??)?", q.strip(), re.I)
     years = TOTAL_YEARS if total else SKILL_YEARS
 
     if field_type in ("select", "radio") and real_opts:
