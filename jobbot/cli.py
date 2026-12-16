@@ -214,6 +214,35 @@ def _filter_jobs(jobs: list, cfg: dict, posted_within: int | None) -> list:
     return jobs
 
 
+LINKEDIN_LIMIT_LOG = Path("logs/linkedin_limit.txt")
+
+
+def _linkedin_limit_today() -> str | None:
+    """The 'limit reached' line logged today, if LinkedIn's daily Easy Apply cap was hit."""
+    import time as _t
+
+    today = _t.strftime("%Y-%m-%d")
+    try:
+        lines = LINKEDIN_LIMIT_LOG.read_text().splitlines()
+    except OSError:
+        return None
+    return next((ln for ln in reversed(lines) if ln.startswith(today)), None)
+
+
+def _log_linkedin_limit(store: Store) -> int:
+    """Record that the cap was hit, with how many LinkedIn applications went out today."""
+    import time as _t
+
+    n = store.conn.execute(
+        "SELECT COUNT(*) FROM applications a JOIN jobs j ON j.id = a.job_id WHERE j.source = 'linkedin' "
+        "AND a.outcome = 'submitted' AND date(a.applied_at, 'unixepoch', 'localtime') = date('now', 'localtime')"
+    ).fetchone()[0]
+    LINKEDIN_LIMIT_LOG.parent.mkdir(exist_ok=True)
+    with LINKEDIN_LIMIT_LOG.open("a") as f:
+        f.write(f"{_t.strftime('%Y-%m-%d %H:%M')} limit reached after {n} LinkedIn applications today\n")
+    return n
+
+
 def cmd_apply(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     store = Store(cfg.get("database", "jobs.db"))
@@ -263,6 +292,11 @@ def cmd_apply(args: argparse.Namespace) -> None:
             print(f"Filtered out {external_count} queued {source} job(s) that need an external "
                   f"site (jobs.easy_apply=0) -- pass --include-external to visit those too.\n")
 
+    if source == "linkedin" and _linkedin_limit_today():
+        print(f"Skipping LinkedIn for the rest of today -- {_linkedin_limit_today()}.")
+        store.close()
+        return
+
     if source == "linkedin":
         linkedin_jobs = [j for j in all_queued if j["source"] == "linkedin"]
         linkedin_jobs.sort(key=_location_priority)
@@ -308,6 +342,11 @@ def cmd_apply(args: argparse.Namespace) -> None:
                         break
                     print(f"  !! error: {e}")
                     outcome = "error"
+                if outcome == "daily_limit":
+                    # Not logged against the job -- it stays queued for tomorrow.
+                    n = _log_linkedin_limit(store)
+                    print(f"  Stopping LinkedIn until tomorrow (limit hit after {n} applications today).")
+                    break
                 store.log_application(job["id"], mode="auto" if auto_submit else "manual", outcome=outcome)
                 if outcome in ("skipped", "already_applied", "needs_review"):
                     _t.sleep(random.uniform(3, 6))  # nothing was filled in; short human-ish gap
@@ -605,6 +644,8 @@ def _run_status(store: Store, since: int, daily_cap: int) -> str:
     if questions:
         lines.append(f"{len(questions)} question(s) I got stuck on -- reply to Claude with answers:")
         lines += [f"{i}. {q}" for i, q in enumerate(questions, 1)]
+    if _linkedin_limit_today():
+        lines.append("LinkedIn: " + _linkedin_limit_today().split(" ", 2)[2] + " -- paused until tomorrow.")
     lines.append(f"Today: {store.applications_today()}/{daily_cap}. Next run {next_run}.")
     return "\n".join(lines)
 

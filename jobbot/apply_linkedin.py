@@ -1109,6 +1109,30 @@ def _fill_work_history(root) -> None:
               f"{' '.join(wanted[2:]) if tm else 'present'}")
 
 
+# LinkedIn caps Easy Apply submissions per day (user hit it 2026-12-16 after 45);
+# past it, clicking Easy Apply shows a notice instead of the form. Wording not
+# captured yet, so match the likely phrasings loosely.
+_DAILY_LIMIT = re.compile(
+    r"(reached|hit|exceeded) (the |your |today.s )?(daily )?(easy apply )?(application |submission )?limit"
+    r"|limit (on )?(daily|the number of) (easy apply )?(applications|submissions)"
+    r"|apply (again )?tomorrow|come back tomorrow", re.I)
+
+
+def _daily_limit_message(page: Page) -> str | None:
+    """The text of LinkedIn's 'daily limit reached' notice, if one is showing."""
+    try:
+        for loc in (page.locator("[role=dialog], [role=alertdialog], .artdeco-modal, [role=alert]"),):
+            for i in range(min(loc.count(), 5)):
+                el = loc.nth(i)
+                if el.is_visible():
+                    t = " ".join(el.inner_text(timeout=1000).split())
+                    if _DAILY_LIMIT.search(t):
+                        return t
+    except Exception:
+        pass
+    return None
+
+
 def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_name: str | None,
                        events: list[str], unattended: bool = False) -> str:
     print(f"\n--- {job['title']} | {job['company']} ---")
@@ -1167,6 +1191,14 @@ def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_
         root = _modal_root(page)
         if root:
             break
+        limit_msg = _daily_limit_message(page)
+        if limit_msg:
+            try:
+                page.screenshot(path="debug_linkedin_limit.png")
+            except Exception:
+                pass
+            print(f"  LinkedIn's daily Easy Apply limit is reached: \"{limit_msg[:160]}\"")
+            return "daily_limit"
         page.wait_for_timeout(500)
 
     if not root:
