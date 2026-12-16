@@ -22,3 +22,9 @@ __pycache__/
 # One-off script with real contact info hardcoded -- superseded by
 # config.example.yaml, not needed going forward
 fix_config.py
+logs/
+
+# Personal resumes and their text caches (2026-12-16)
+/*.pdf
+/*.docx
+*.cache.txt

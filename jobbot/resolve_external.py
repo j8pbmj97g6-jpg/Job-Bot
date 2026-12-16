@@ -29,6 +29,18 @@ ATS_HOSTS = [
     ("smartrecruiters.com", "smartrecruiters"),
     ("ashbyhq.com", "ashby"),
     ("darwinbox", "darwinbox"),
+    ("zohorecruit", "zoho"),
+    ("keka.com", "keka"),
+    ("freshteam", "freshteam"),
+    ("jobvite.com", "jobvite"),
+    ("workable.com", "workable"),
+    ("bamboohr.com", "bamboohr"),
+    ("recruitee.com", "recruitee"),
+    ("teamtailor.com", "teamtailor"),
+    ("eightfold.ai", "eightfold"),
+    ("phenompeople", "phenom"),
+    ("brassring", "brassring"),
+    ("ultipro.com", "ukg"),
     ("naukri.com", "naukri"),
 ]
 
@@ -96,6 +108,8 @@ def _find_apply(page: Page):
 
 def resolve_one(ctx: BrowserContext, page: Page, job) -> tuple[str | None, str, str]:
     """Returns (url, ats, note)."""
+    if job["source"] == "naukri":
+        return _resolve_naukri(ctx, page, job)
     page.goto(job["url"], wait_until="domcontentloaded")
     pause(2.5, 4.5)
     if "/jobs/view/" not in page.url:
@@ -143,6 +157,39 @@ def resolve_one(ctx: BrowserContext, page: Page, job) -> tuple[str | None, str, 
         tab.close()
         page.bring_to_front()
     return url, ats, how
+
+
+def _resolve_naukri(ctx: BrowserContext, page: Page, job) -> tuple[str | None, str, str]:
+    """Naukri's 'Apply on company site' button opens the employer's page in a new tab."""
+    from .selectors import NAUKRI
+    page.goto(job["url"], wait_until="domcontentloaded", timeout=45000)
+    pause(2.5, 4.0)
+    btn = None
+    for sel in NAUKRI["company_site_button"]:
+        loc = page.locator(sel)
+        if loc.count() and loc.first.is_visible():
+            btn = loc.first
+            break
+    if btn is None:
+        return None, "expired", "no 'Apply on company site' button"
+    try:
+        with ctx.expect_page(timeout=15000) as new:
+            btn.click()
+        tab = new.value
+    except Exception:
+        return None, "unknown", "company-site button opened no new tab"
+    tab.bring_to_front()
+    try:
+        url = _settled_url(tab)
+        ats = classify(url)
+        if _is_dead(tab):
+            ats = "dead_link"
+        elif ats == "other":
+            ats = _ats_from_page(tab)
+    finally:
+        tab.close()
+        page.bring_to_front()
+    return url, ats, "clicked Apply on company site"
 
 
 def _settled_url(tab: Page, max_wait: float = 25, quiet: float = 8) -> str:

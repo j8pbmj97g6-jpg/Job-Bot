@@ -46,6 +46,7 @@ DIFFERENT_PAIRS = [
     ("Are you authorized to work in the United States?", "Do you require visa sponsorship?"),
     ("What is Your CTC?", "What is your current CTC?"),  # bare CTC stays ambiguous/unaliased
     ("Are you an immediate joiner?", "Are you an immediate joiner? If not, specify notice period"),
+    ("Do you have experience as a BA?", "What is your total years of experience as a BA?"),
 ]
 
 for key, questions in SAME_GROUPS:

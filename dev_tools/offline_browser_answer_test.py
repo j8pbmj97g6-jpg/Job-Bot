@@ -38,7 +38,7 @@ with sync_playwright() as p:
     b = p.chromium.launch(headless=True)
 
     # 1) text answered in the browser after ~3s
-    pg = page_with(b, f'<div><p>{QT}</p><div id="w"><input id="t" type="text" aria-label="{QT}"></div></div>'
+    pg = page_with(b, f'<div><p>{QT}</p><div id="w"><input id="t" type="text" aria-label="{QT}" required></div></div>'
                       "<script>setTimeout(()=>{document.getElementById('t').value='6'},3000)</script>")
     t0 = time.time()
     r = A._fill_field(None, pg.locator("#w"), QT, store)
@@ -46,7 +46,7 @@ with sync_playwright() as p:
     check("text answer captured", r is True and got and got["answer"] == "6", f"(took {time.time()-t0:.1f}s, cached={got['answer'] if got else None})")
 
     # 2) dropdown changed in the browser
-    pg = page_with(b, f'<div id="w"><select id="s"><option>Select</option><option>Employed</option><option>Student</option></select></div>'
+    pg = page_with(b, f'<div id="w"><select id="s" required><option>Select</option><option>Employed</option><option>Student</option></select></div>'
                       "<script>setTimeout(()=>{document.getElementById('s').selectedIndex=2},3000)</script>")
     r = A._fill_field(None, pg.locator("#w"), QS, store)
     got = store.get_answer(A.canonicalize(QS) or QS)
@@ -71,7 +71,7 @@ with sync_playwright() as p:
     )
 
     # 3) radio chosen in the browser
-    radio = lambda i, t: (f'<div role="radio" aria-label="{QR}"><div><input type="radio" name="g" id="r{i}">'
+    radio = lambda i, t: (f'<div role="radio" aria-label="{QR}"><div><input type="radio" name="g" id="r{i}" required>'
                           f'<label for="r{i}"></label></div><div><p>{t}</p></div></div>')
     pg = page_with(b, f'<style>input[type=radio]{{position:absolute;opacity:0}}</style><fieldset id="w" role="radiogroup">{radio(1,"Yes")}{radio(2,"No")}</fieldset>'
                       "<script>setTimeout(()=>{document.getElementById('r2').checked=true},3000)</script>")
@@ -81,14 +81,14 @@ with sync_playwright() as p:
 
     # 4) a pre-checked radio is left alone and not cached as a 'user answer'
     QP = "Prefilled question?"
-    pg = page_with(b, f'<fieldset id="w" role="radiogroup"><div role="radio" aria-label="{QP}"><input type="radio" name="h" id="p1" checked><label for="p1"></label><p>Yes</p></div>'
+    pg = page_with(b, f'<fieldset id="w" role="radiogroup"><div role="radio" aria-label="{QP}"><input type="radio" name="h" id="p1" checked required><label for="p1"></label><p>Yes</p></div>'
                       f'<div role="radio" aria-label="{QP}"><input type="radio" name="h" id="p2"><label for="p2"></label><p>No</p></div></fieldset>')
     r = A._fill_field(None, pg.locator("#w"), QP, store)
     check("pre-checked radio skipped, nothing cached", r is True and store.get_answer(QP) is None)
 
     # 5) form disappears while waiting -> gives up cleanly (no answer cached)
     QC = "Will this vanish?"
-    pg = page_with(b, f'<div id="w"><input id="c" type="text" aria-label="{QC}"></div>'
+    pg = page_with(b, f'<div id="w"><input id="c" type="text" aria-label="{QC}" required></div>'
                       "<script>setTimeout(()=>{document.getElementById('w').remove()},1500)</script>")
     t0 = time.time()
     r = A._fill_field(None, pg.locator("#w"), QC, store)
@@ -101,7 +101,7 @@ with sync_playwright() as p:
             self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
             first = getattr(self.server, "hits", 0) == 0
             self.server.hits = getattr(self.server, "hits", 0) + 1
-            body = ('<div id="w"><input id="c" type="text" aria-label="Reload me?"></div>'
+            body = ('<div id="w"><input id="c" type="text" aria-label="Reload me?" required></div>'
                     "<script>setTimeout(()=>location.reload(),1500)</script>") if first else "<p>fresh page, no form</p>"
             self.wfile.write(body.encode())
         def log_message(self, *a): pass

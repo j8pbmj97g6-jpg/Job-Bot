@@ -19,7 +19,7 @@ Q3 = "How many years of work experience do you have with REST APIs?"
 HTML = f"""
 <style>input[type=radio]{{position:absolute;opacity:0;width:0;height:0}}</style>
 <body><div><div><p>4/5 pages</p></div>
-<fieldset role="radiogroup"><div role="radio" aria-label="Rohit Prasad.pdf"><input type="radio" name="cv" id="cv1"><label for="cv1"></label></div>
+<fieldset role="radiogroup"><div role="radio" aria-label="Alex Doe.pdf"><input type="radio" name="cv" id="cv1"><label for="cv1"></label></div>
 <div role="radio" aria-label="Other Resume.pdf"><input type="radio" name="cv" id="cv2"><label for="cv2"></label></div></fieldset>
 <div><p>Additional Questions</p>
  <div><p>{Q1}*</p>

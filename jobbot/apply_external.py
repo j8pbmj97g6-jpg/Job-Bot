@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from playwright.sync_api import BrowserContext, Page
 
@@ -26,6 +27,7 @@ from .answer_aliases import canonicalize
 from .apply_linkedin import _await_answer
 from .browser import pause
 from .db import Store
+from .resolve_external import classify
 
 # ---------- page reading ----------
 
@@ -38,11 +40,20 @@ FIELDS_JS = r"""
                    && getComputedStyle(e).visibility !== 'hidden';
   const clean = t => (t || '').replace(/\s+/g, ' ').trim();
   const chrome = e => !!e.closest('header, footer, nav, [role=navigation], [role=search], [role=banner]');
-  const textOf = id => { const n = document.getElementById(id); return n ? n.innerText : ''; };
+  // SmartRecruiters (and other web-component forms) put fields inside shadow
+  // roots, which document.querySelectorAll doesn't enter -- search them too.
+  const deep = (sel, root = document) => {
+    const found = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) found.push(...deep(sel, el.shadowRoot));
+    return found;
+  };
+  let curRoot = document;  // the (shadow) root of the control being labelled
+  const textOf = id => { const n = curRoot.getElementById ? curRoot.getElementById(id) : null; return n ? n.innerText : ''; };
   function labelFor(e) {
+    curRoot = e.getRootNode();
     if (e.getAttribute('aria-labelledby'))
       return clean(e.getAttribute('aria-labelledby').split(/\s+/).map(textOf).join(' '));
-    if (e.id) { const l = document.querySelector(`label[for="${CSS.escape(e.id)}"]`); if (l && clean(l.innerText)) return clean(l.innerText); }
+    if (e.id) { const l = curRoot.querySelector(`label[for="${CSS.escape(e.id)}"]`); if (l && clean(l.innerText)) return clean(l.innerText); }
     const wrap = e.closest('label'); if (wrap && clean(wrap.innerText)) return clean(wrap.innerText);
     if (e.getAttribute('aria-label')) return clean(e.getAttribute('aria-label'));
     // Nearest ancestor (up to 4 levels) that has its own text besides this control.
@@ -56,6 +67,7 @@ FIELDS_JS = r"""
     return clean(e.getAttribute('placeholder') || e.getAttribute('name') || '');
   }
   function groupLabel(e) {
+    curRoot = e.getRootNode();
     const fs = e.closest('fieldset'); if (fs) { const lg = fs.querySelector('legend'); if (lg) return clean(lg.innerText); }
     const rg = e.closest('[role=radiogroup], [role=group]');
     if (rg) { const t = rg.getAttribute('aria-label') || (rg.getAttribute('aria-labelledby') ? textOf(rg.getAttribute('aria-labelledby')) : ''); if (t) return clean(t); }
@@ -68,7 +80,29 @@ FIELDS_JS = r"""
   }
   const out = [], groups = {};
   let k = 0;
-  for (const e of document.querySelectorAll('input, select, textarea, [role=combobox]')) {
+  for (const e of deep('input, select, textarea, [role=combobox], button[aria-haspopup=listbox]')) {
+    if (e.matches('button[aria-haspopup=listbox]')) {
+      // Workday dropdown ("State", "Phone Device Type"): a button that opens a listbox.
+      if (e.disabled || chrome(e) || !vis(e)) continue;
+      const id = 'f' + (k++);
+      e.setAttribute('data-jb', id);
+      const shown = clean(e.innerText);
+      // Its aria-labelledby includes the button's own text ("Select One Required"),
+      // which hid the real question and got a blind "Yes" (Northern Trust, 2026-10-22).
+      const strip = t => clean(t).replace(/\s*(select one|select)\s*(required)?\s*$/i, '').replace(/\s*\*\s*$/, '');
+      let lab = strip(e.getAttribute('aria-label') || '');
+      if (!lab) {
+        const ff = e.closest('[data-automation-id^="formField"], fieldset, [role=group]');
+        const l = ff && ff.querySelector('label, legend');
+        lab = l ? strip(l.innerText) : '';
+      }
+      // No generic labelFor() fallback: its ancestor-text walk can pick up a
+      // neighbouring question. Unlabelled -> left to the user.
+      out.push({kind: 'combobox', inputType: 'listbox', handle: id, label: lab,
+                required: e.getAttribute('aria-required') === 'true' || /required|\*/i.test(e.getAttribute('aria-label') || ''),
+                value: /^select( one)?$/i.test(shown) ? '' : shown, name: e.name || '', elid: e.id || ''});
+      continue;
+    }
     const type = (e.getAttribute('type') || e.tagName).toLowerCase();
     if (['hidden', 'submit', 'button', 'image', 'reset', 'search'].includes(type)) continue;
     if (e.disabled || chrome(e) || e.classList.contains('iti__search-input')) continue;
@@ -103,6 +137,33 @@ FIELDS_JS = r"""
 }
 """
 
+# Tags and returns the index of the first visible button/link matching a regex
+# (Python patterns used here are also valid JS regexes; matched case-insensitively).
+BUTTON_JS = r"""
+(src) => {
+  const rx = new RegExp(src, 'i');
+  const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+  const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length)
+                   && getComputedStyle(e).visibility !== 'hidden';
+  const deep = (sel, root = document) => {  // also inside shadow roots (see FIELDS_JS)
+    const found = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) found.push(...deep(sel, el.shadowRoot));
+    return found;
+  };
+  window.__jbBtn = (window.__jbBtn || 0) + 1;
+  for (const e of deep('button, a, [role=button], [role=link], input[type=submit], input[type=button]')) {
+    if (!vis(e) || e.disabled || e.getAttribute('aria-disabled') === 'true') continue;
+    const aria = clean(e.getAttribute('aria-label'));
+    const texts = [clean(e.innerText), clean(e.value), aria, aria.split(/\.\s/)[0].replace(/\.$/, '')];
+    if (texts.some(t => t && rx.test(t))) {
+      e.setAttribute('data-jbbtn', window.__jbBtn);
+      return window.__jbBtn;
+    }
+  }
+  return null;
+}
+"""
+
 CONFIRM_RE = re.compile(
     r"thank you for (applying|your (application|interest))|application (has been |was )?"
     r"(submitted|received|sent)|successfully (applied|submitted)|we.ve received your application",
@@ -110,8 +171,22 @@ CONFIRM_RE = re.compile(
 )
 SUBMIT_RE = re.compile(r"^(submit( (my |your )?application)?|send application|apply|apply now|finish|complete application)$", re.I)
 NEXT_RE = re.compile(r"^(next|continue|save (and|&) continue|proceed|next step|save & next)$", re.I)
-APPLY_RE = re.compile(r"^(apply( now| for this job| online| to job)?|i.m interested|apply manually)$", re.I)
+APPLY_RE = re.compile(r"^(apply( now| for this job| online| to job)?|i.m interested|(continue|resume) (my |your )?application)$", re.I)
 ACCOUNT_RE = re.compile(r"create account|sign up|register|sign in|log ?in", re.I)
+CREATE_RE = re.compile(r"^(create (an |my |new )?(account|profile)|sign up|register|new user\??|"
+                       r"start (an |your |new )?application|"
+                       r"(don.t|do not) have an account\??( sign up| create one| register)?)"
+                       r"( now| here| today)?$", re.I)
+# User's choice (2026-10-22): let the site read the resume rather than typing work history.
+START_AUTOFILL_RE = re.compile(r"^(autofill (with|from) (my )?(resume|cv)|apply with (resume|cv)|upload (your |my )?(resume|cv))$", re.I)
+START_LAST_RE = re.compile(r"^use my last application$", re.I)
+START_MANUAL_RE = re.compile(r"^apply manually$", re.I)
+SIGNIN_RE = re.compile(r"^(sign ?in|log ?in|login|continue|next|submit)$", re.I)
+VERIFY_RE = re.compile(r"verif(y|ication) (code|email|your email|link)|check your (e-?mail|inbox)|"
+                       r"we.ve sent (you )?(an? )?(e-?mail|code|link)|enter the code", re.I)
+PW_RULES_RE = re.compile(r"password (must|should|does not meet|requirements?|is too)", re.I)
+BAD_LOGIN_RE = re.compile(r"(invalid|incorrect|wrong) (e-?mail|user ?name|password|credentials)|"
+                          r"(e-?mail|user ?name|password) (is )?(invalid|incorrect)|account (is )?locked", re.I)
 SEARCH_RE = re.compile(r"\b(search|keyword|newsletter|subscribe|job alert)\b", re.I)
 CONSENT_RE = re.compile(r"\b(agree|consent|acknowledge|privacy|terms|accept|certify|confirm that)\b", re.I)
 RESUME_RE = re.compile(r"\b(resume|cv|curriculum)\b", re.I)
@@ -127,6 +202,8 @@ class ExternalApplier:
         prof = cfg.get("profile", {})
         self.resume = str(Path(prof.get("resume_path", "./resume.pdf")).resolve())
         self.auto_submit = bool(cfg.get("applier", {}).get("external_auto_submit", True))
+        self.job_source = "linkedin"
+        self.uploaded_on: set[str] = set()
         contact = prof.get("contact", {}) or {}
         name = (contact.get("name") or "").split()
         line = contact.get("line", "")
@@ -187,6 +264,14 @@ class ExternalApplier:
             return cached["answer"], key, "saved"
         ftype = "text" if kind in ("text", "textarea", "combobox") else kind
         guess = auto_answer.guess(label, ftype, options)
+        if guess and self.job_source == "naukri" and re.search(r"how did you (hear|find|learn)", label, re.I):
+            # auto_answer assumes LinkedIn; this job came from Naukri.
+            naukri = [o for o in options or [] if re.search(r"naukri", o, re.I)]
+            boards = [o for o in options or [] if re.search(r"job (board|site|portal)|other", o, re.I)]
+            guess = (naukri or boards or [None])[0] if options else "Naukri"
+            if guess is None:
+                return None, key, None
+            return guess, None, "guess"  # don't save: the answer depends on the job's source
         if guess:
             return guess, key, "guess"
         return None, key, None
@@ -249,7 +334,7 @@ class ExternalApplier:
                 opts[idx].click(timeout=5000)
                 self._remember(key, texts[idx], "select", label, src)
                 return "filled"
-        if not ans:
+        if not ans or f.get("inputType") == "listbox":  # a button can't be typed into
             page.keyboard.press("Escape")
             return "unknown"
         # Async search list (country, city): type it and take the first match.
@@ -267,6 +352,10 @@ class ExternalApplier:
         """Returns 'filled', 'skip' (nothing to do) or 'unknown'."""
         label = _norm(f.get("label", ""))
         kind = f["kind"]
+        if not label and kind in ("radio", "checkbox"):
+            label = " / ".join(f.get("options") or [])  # e.g. a lone "I agree to the terms" box
+        if not label and f.get("inputType") == "listbox":
+            return "unknown"  # a dropdown whose question we can't read: never guess it
         if not label or SEARCH_RE.search(label):
             return "skip"
 
@@ -274,9 +363,19 @@ class ExternalApplier:
             ident = f"{f.get('elid', '')} {f.get('name', '')}"
             if "cover" in ident.lower() or "cover" in label.lower():
                 return "skip"
-            if RESUME_RE.search(label) or RESUME_RE.search(ident):
+            # Workday's autofill step labels its box "Upload a file" -- the page
+            # heading ("Autofill with Resume") is what says it's for the resume.
+            generic = re.search(r"upload|select (a )?file|drop|attach|browse", label, re.I)
+            if RESUME_RE.search(label) or RESUME_RE.search(ident) or (
+                    generic and self._page_says(page, RESUME_RE)):
+                # Once per page: the form is re-read whenever it changes (e.g. while
+                # the user edits it), and Workday adds a new copy on every upload.
+                where = page.url.split("?")[0]
+                if where in self.uploaded_on:
+                    return "skip"
                 try:
                     page.locator(f'[data-jb="{f["handle"]}"]').set_input_files(self.resume, timeout=8000)
+                    self.uploaded_on.add(where)
                     print(f"    Uploaded resume -> {label[:50]}")
                     return "filled"
                 except Exception as e:
@@ -335,8 +434,17 @@ class ExternalApplier:
         """Wait for the user to fill one field in the browser, then save it."""
         label = _norm(f.get("label", "")) or " / ".join(f.get("options", []))
         handle = f.get("handle") or (f.get("handles") or [None])[0]
+        key = canonicalize(label) or label
+        from_store = {}
 
         def read() -> str:
+            # An answer written into the answers table while we wait (the user's
+            # 2026-10-22 instruction: essay answers are drafted from the resume by
+            # the Claude session running the bot) is taken as if typed here.
+            saved = self.store.get_answer(key)
+            if saved and f["kind"] in ("text", "textarea"):
+                from_store["answer"] = saved["answer"]
+                return saved["answer"]
             if f["kind"] in ("radio", "checkbox"):
                 for h, opt in zip(f["handles"], f["options"]):
                     if page.locator(f'[data-jb="{h}"]').is_checked(timeout=2000):
@@ -345,13 +453,21 @@ class ExternalApplier:
             el = page.locator(f'[data-jb="{handle}"]')
             if f["kind"] == "select":
                 return el.evaluate("e => e.selectedIndex > 0 ? e.options[e.selectedIndex].text : ''", timeout=2000)
+            # Typed answers count only once the user has left the box: a pause
+            # mid-sentence ("mainly because of") was read as the final answer and
+            # the form got submitted half-written (confirmed live, 2026-10-22).
+            if el.evaluate("e => e === document.activeElement", timeout=2000):
+                return ""
             return el.input_value(timeout=2000)
 
         answer, source = _await_answer(label, read, options=f.get("options"), timeout=600, page=page)
         if source in ("closed", "timeout"):
             return source
+        if answer and answer == from_store.get("answer"):
+            page.locator(f'[data-jb="{handle}"]').fill(answer)
+            print(f"    Filled the drafted answer: {answer.strip()[:80]}")
+            return "store"
         if answer and f.get("inputType") != "password":
-            key = canonicalize(label) or label
             self.store.put_answer(key, answer.strip(), f["kind"], display_question=label)
             print(f"    Saved your answer: {answer.strip()[:80]}")
         if answer and source == "terminal" and f["kind"] in ("text", "textarea"):
@@ -378,24 +494,97 @@ class ExternalApplier:
 
     @staticmethod
     def _button(page: Page, rx: re.Pattern):
-        for role in ("button", "link"):
-            loc = page.get_by_role(role, name=rx)
-            for i in range(min(loc.count(), 6)):
-                el = loc.nth(i)
+        """First visible, enabled button/link whose visible text -- or the first
+        sentence of its aria-label / value -- matches `rx`. (Accenture's link reads
+        'Apply for this job' but its aria-label appends 'This will open ... tab.',
+        so matching the accessible name alone missed it.)"""
+        try:
+            n = page.evaluate(BUTTON_JS, rx.pattern)
+        except Exception:
+            return None
+        return page.locator(f'[data-jbbtn="{n}"]') if n is not None else None
+
+    # ---------- accounts ----------
+
+    def _handle_account(self, page: Page) -> str:
+        """Sign in with the account saved for this site, or create one with the
+        shared email + password and save it. Returns 'signed_in', 'created',
+        'to_signup' (clicked through to the sign-up form), 'verify' (the site
+        wants an emailed code/link) or 'manual'."""
+        if not self.password:
+            return "manual"
+        if self._has_captcha(page):
+            return "manual"
+        host = urlparse(page.url).hostname or ""
+        platform = classify(page.url)
+        fields = page.evaluate(FIELDS_JS)
+        pw = [f for f in fields if f.get("inputType") == "password"]
+        emails = [f for f in fields if f.get("inputType") == "email"
+                  or re.search(r"e-?mail|user ?name|login id", f.get("label", ""), re.I)]
+        cred = self.store.get_external_credential(platform, host)
+
+        def fill(fs, value):
+            for f in fs:
                 try:
-                    if el.is_visible() and el.is_enabled():
-                        return el
+                    page.locator(f'[data-jb="{f["handle"]}"]').fill(value, timeout=5000)
                 except Exception:
-                    continue
-        loc = page.locator("input[type=submit]")
-        for i in range(min(loc.count(), 4)):
-            el = loc.nth(i)
-            try:
-                if el.is_visible() and rx.search((el.get_attribute("value") or "").strip()):
-                    return el
-            except Exception:
-                continue
-        return None
+                    pass
+
+        if len(pw) >= 2:  # password + confirm password: a sign-up form
+            fill(emails, self.email)
+            fill(pw, self.password)
+            self.fill_page(page)  # name / consent boxes on the same form
+            btn = self._button(page, CREATE_RE) or self._button(page, SUBMIT_RE)
+            if btn is None:
+                return "manual"
+            print(f"    Creating an account on {host} with {self.email}.")
+            self._click(btn)
+            page.wait_for_timeout(6000)
+            if self._page_says(page, PW_RULES_RE):
+                print("    The site rejected the shared password (its rules differ).")
+                return "manual"
+            self.store.save_external_credential(platform, host, self.email, self.password,
+                                                notes="created by apply-external")
+            return "verify" if self._page_says(page, VERIFY_RE) else "created"
+
+        # One password box: a sign-in form.
+        if cred is None:
+            to_signup = self._button(page, CREATE_RE)
+            if to_signup is not None:
+                print(f"    No account saved for {host} -- opening its sign-up form.")
+                self._click(to_signup)
+                return "to_signup"
+        fill(emails, cred["email"] if cred else self.email)
+        fill(pw, cred["password"] if cred else self.password)
+        btn = self._button(page, SIGNIN_RE)
+        if btn is None:
+            return "manual"
+        print(f"    Signing in to {host}" + ("" if cred else " (trying the shared password)") + ".")
+        self._click(btn)
+        page.wait_for_timeout(6000)
+        if self._page_says(page, VERIFY_RE):
+            return "verify"
+        still_signin = any(f.get("inputType") == "password" for f in page.evaluate(FIELDS_JS))
+        if still_signin or self._page_says(page, BAD_LOGIN_RE):
+            return "manual"
+        if cred is None:
+            self.store.save_external_credential(platform, host, self.email, self.password,
+                                                notes="sign-in worked with shared password")
+        return "signed_in"
+
+    @staticmethod
+    def _click(el) -> None:
+        try:
+            el.click(timeout=8000)
+        except Exception:
+            el.click(timeout=8000, force=True)  # Workday's click_filter overlay intercepts clicks
+
+    @staticmethod
+    def _page_says(page: Page, rx: re.Pattern) -> bool:
+        try:
+            return bool(rx.search(page.inner_text("body", timeout=3000)))
+        except Exception:
+            return False
 
     @staticmethod
     def _has_captcha(page: Page) -> bool:
@@ -444,6 +633,8 @@ class ExternalApplier:
 
     def apply(self, ctx: BrowserContext, job) -> str:
         """Returns 'submitted', 'left_open' (user didn't finish), or 'error'."""
+        self.job_source = job["source"] if "source" in job.keys() else "linkedin"
+        self.uploaded_on = set()
         page = ctx.new_page()
         page.goto(job["apply_url"], wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(4000)
@@ -453,6 +644,7 @@ class ExternalApplier:
         deadline = time.time() + 25 * 60
         last_sig = None
         tries: dict = {}
+        empty_waits = 0
         while time.time() < deadline:
             open_pages = [p for p in ctx.pages if not p.is_closed()]
             if not open_pages:
@@ -484,6 +676,13 @@ class ExternalApplier:
                 last_sig = None
                 continue
 
+            if not fields and empty_waits < 4:
+                # Sign-in / SPA pages often render their form a few seconds late.
+                empty_waits += 1
+                tries[sig] -= 1
+                last_sig = None
+                page.wait_for_timeout(4000)
+                continue
             stats = self.fill_page(page)
             print(f"    Page: {stats['fields']} field(s), filled {stats['filled']}, "
                   f"{len(stats['unknown'])} need you.")
@@ -493,26 +692,42 @@ class ExternalApplier:
                     if self._confirmed(page) or self._ask_user(page, f) in ("closed", "timeout"):
                         break  # page changed (user moved on / submitted) -- re-read it
 
-            if stats["password"] and self._button(page, ACCOUNT_RE):
-                print("    Sign-up / sign-in page: email + password filled. Click Create Account / "
-                      "Sign In yourself (and verify the email if asked).")
+            if stats["password"]:
+                result = self._handle_account(page)
                 last_sig = None
+                if result in ("signed_in", "created", "to_signup"):
+                    page.wait_for_timeout(5000)
+                    continue
+                if result == "verify":
+                    print("    The site sent a verification email to "
+                          f"{self.email} -- open it and click the link / enter the code in the window.")
+                else:
+                    print("    Couldn't get past the sign-in / sign-up page -- over to you in the window.")
                 self._wait_for_change(page, sig)
                 continue
 
+            # Workday (and similar) ask how to start once Apply is clicked.
+            start = (self._button(page, START_AUTOFILL_RE) or self._button(page, START_LAST_RE)
+                     or self._button(page, START_MANUAL_RE))
+            if start is not None:
+                print(f"    Choosing \"{(start.inner_text(timeout=2000) or '').strip()}\".")
+                self._click(start)
+                page.wait_for_timeout(5000)
+                last_sig = None
+                continue
             nxt = self._button(page, NEXT_RE)
             sub = self._button(page, SUBMIT_RE)
             if nxt is not None:
-                nxt.click(timeout=8000)
+                self._click(nxt)
                 page.wait_for_timeout(4000)
             elif sub is not None and stats["fields"] < 2 and APPLY_RE.search(
                     (sub.inner_text(timeout=2000) or "").strip()):
                 print("    Clicking Apply to open the application.")
-                sub.click(timeout=8000)
+                self._click(sub)
                 page.wait_for_timeout(5000)
             elif sub is not None and self.auto_submit and not self._has_captcha(page):
                 print("    Submitting.")
-                sub.click(timeout=8000)
+                self._click(sub)
                 page.wait_for_timeout(6000)
             else:
                 why = "CAPTCHA on the page" if sub is not None and self._has_captcha(page) else \

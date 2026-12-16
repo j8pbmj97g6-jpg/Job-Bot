@@ -199,6 +199,121 @@ with sync_playwright() as p:
     check("already-applied job recognized before any click", outcome6 == "already_applied", f"(got {outcome6!r})")
     srv3.shutdown()
 
+    # 7) 2026-12 resume-upload step, markup captured live: 'Upload Resume' /
+    # "I'll do it later" div chips above a hidden input.chatbot_Uploader.
+    # Variant A: the upload enables Save, Save submits. Variant B: the upload
+    # moves the chat on to a new question by itself. Variant C: the chip opens
+    # no file chooser, so the hidden input is set directly.
+    resume = os.path.join(tempfile.mkdtemp(), "resume.pdf")
+    open(resume, "wb").write(b"%PDF-1.4 test")
+
+    def upload_html(on_change, chip_opens_chooser=True):
+        click = "document.getElementById('_u1Uploader').click()" if chip_opens_chooser else ""
+        return f"""<html><body>
+        <button id="apply-button">Apply</button>
+        <div class="chatbot_DrawerContentWrapper">
+          <div class="chatbot_Nav"><div class="crossIcon chatBot chatBot-ic-cross"></div></div>
+          <div class="chatbot_MessageContainer">
+            <ul class="list" id="chatList">
+              <li class="botItem chatbot_ListItem"><div class="botMsg msg"><div><span>Hi! Alex, The recruiter needs some profile information also.</span></div></div></li>
+              <li class="botItem chatbot_ListItem"><div class="botMsg msg"><div><span>Please upload your resume.</span></div></div></li>
+            </ul>
+            <div class="footerInputBoxWrapper"><div id="_u1InputBox" class="d-none chatbot_SendMessageContainer">
+              <div id="userInput__u1InputBox" class="textArea" contenteditable="true"></div></div></div>
+            <div class="chipsContainer"><div class="chips"><div class="chatbot_Chips chatbot_ChipsInRow">
+              <div id="up" class="chatbot_Chip chipInRow chipItem"><span>Upload Resume</span></div>
+              <div id="later" class="chatbot_Chip chipInRow chipItem"><span>I'll do it later</span></div>
+            </div></div></div>
+          </div>
+          <div class="sendMsgbtn_container"><div id="send" class="send disabled"><div class="sendMsg" tabindex="0">Save</div></div></div>
+          <form><input class="chatbot_Uploader" type="file" id="_u1Uploader" accept=""></form>
+        </div>
+        <script>
+          window.uploaded = null;
+          document.getElementById('up').addEventListener('click', () => {{ {click} }});
+          document.getElementById('later').addEventListener('click', () => window.clickedLater = true);
+          const inp = document.getElementById('_u1Uploader');
+          inp.addEventListener('change', () => {{
+            window.uploaded = inp.files[0] && inp.files[0].name;
+            setTimeout(() => {{ {on_change} }}, 1500);  // upload takes a moment
+          }});
+          const send = document.getElementById('send');
+          const box = document.getElementById('userInput__u1InputBox');
+          new MutationObserver(() => {{
+            if (box.innerText.trim()) send.classList.remove('disabled');
+          }}).observe(box, {{childList: true, characterData: true, subtree: true}});
+          send.addEventListener('click', () => {{
+            if (send.classList.contains('disabled')) return;
+            history.pushState({{}}, '', '/myapply/saveApply?strJobsarr=[12345]&applytype=single'
+              + '&multiApplyResp=%7B%2212345%22%3A200%7D');
+          }});
+        </script></body></html>"""
+
+    enable_save = "send.classList.remove('disabled')"
+    next_question = """
+      document.querySelector('.chipsContainer').remove();
+      document.getElementById('_u1InputBox').classList.remove('d-none');
+      document.getElementById('chatList').insertAdjacentHTML('beforeend',
+        '<li class="botItem chatbot_ListItem"><div class="botMsg msg"><div><span>How many years of experience do you have in SQL?</span></div></div></li>');
+    """
+
+    def serve(html):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(html.encode())
+
+            def log_message(self, *a):
+                pass
+
+        s = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+
+    for label, html, path, want in [
+        ("A: upload enables Save, Save submits", upload_html(enable_save), resume, "submitted"),
+        ("B: upload moves on to a new question", upload_html(next_question), resume, "submitted"),
+        ("C: no file chooser -> hidden input set", upload_html(enable_save, False), resume, "submitted"),
+        ("D: missing resume file -> left for review", upload_html(enable_save), "/nope/resume.pdf",
+         "awaiting_review"),
+    ]:
+        s = serve(html)
+        pg = b.new_page()
+        job7 = dict(JOB)
+        job7["url"] = f"http://127.0.0.1:{s.server_port}/"
+        outcome7 = N.apply_to_job(pg, store, job7, auto_submit=True, resume_path=path)
+        uploaded = pg.evaluate("window.uploaded") if outcome7 != "awaiting_review" else None
+        later = pg.evaluate("window.clickedLater || false") if not pg.is_closed() else None
+        check(f"resume upload {label}",
+              outcome7 == want and (want != "submitted" or uploaded == "resume.pdf") and not later,
+              f"(got {outcome7!r}, uploaded={uploaded!r}, clicked later={later})")
+        s.shutdown()
+
+    # 8) Late 'Applied' (confirmed live 2026-12-15): the last Save leaves the chat
+    # open, no saveApply URL, and the page shows 'Applied' only ~3s later.
+    rid = "late1"
+    late_html = f"""<html><body>
+    <button id="apply-button">Apply</button>
+    {chat_html(rid=rid, question="How many years of experience do you have in SQL?")}
+    <script>
+      const box = document.getElementById('userInput_{rid}InputBox');
+      new MutationObserver(() => {{
+        if (box.innerText.trim()) document.querySelector('.sendMsg').classList.remove('disabled');
+      }}).observe(box, {{childList: true, characterData: true, subtree: true}});
+      document.querySelector('.sendMsg').addEventListener('click', () => setTimeout(() =>
+        document.getElementById('apply-button').outerHTML = '<span>Applied</span>', 3000));
+    </script></body></html>"""
+    s = serve(late_html)
+    pg = b.new_page()
+    job8 = dict(JOB)
+    job8["url"] = f"http://127.0.0.1:{s.server_port}/"
+    outcome8 = N.apply_to_job(pg, store, job8, auto_submit=True)
+    check("late 'Applied' after the last Save counts as submitted", outcome8 == "submitted",
+          f"(got {outcome8!r})")
+    s.shutdown()
+
     b.close()
 
 store.close()

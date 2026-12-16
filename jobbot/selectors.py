@@ -13,6 +13,8 @@ LINKEDIN = {
         "ul.jobs-search__results-list",
     ],
     "job_card": [
+        # Nov 2026 /jobs/search-results/ layout (obfuscated classes); outer copy only
+        "[componentkey^='job-card-component-ref-']:not([componentkey^='job-card-component-ref-'] *)",
         "li[data-occludable-job-id]",
         "div.job-card-container",
         "li.jobs-search-results__list-item",
@@ -168,4 +170,15 @@ NAUKRI = {
         "button#company-site-button",
         "span.company-site-button",
     ],
+}
+
+INDEED = {
+    # in.indeed.com search results, captured 2026-12-15. Hashed css-* classes
+    # change every build -- only data-* / testid / id hooks are used.
+    "job_card_link": ["a[data-jk]"],
+    "card_title": ["span[id^='jobTitle-']", "h2.jobTitle span", "h3.jobTitle span"],
+    "card_company": ["[data-testid='company-name']"],
+    "card_location": ["[data-testid='text-location']"],
+    "card_snippet": ["[data-testid='belowJobSnippet']"],
+    "next_page": ["a[data-testid='pagination-page-next']"],
 }

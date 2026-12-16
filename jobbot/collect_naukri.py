@@ -27,6 +27,8 @@ def build_url(search: dict, page_no: int = 1) -> str:
         params["experience"] = str(search["experience_years"])
     if search.get("posted_within_days"):
         params["jobAge"] = str(search["posted_within_days"])
+    if search.get("remote"):
+        params["wfhType"] = "2"  # Naukri's "Remote" work-mode filter
     if search.get("min_salary_lpa"):
         params["ctcFilter"] = f"{search['min_salary_lpa']}to100"
     if page_no > 1:

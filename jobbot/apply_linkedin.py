@@ -22,7 +22,7 @@ from pathlib import Path
 
 from playwright.sync_api import Page
 
-from . import auto_answer, question_matcher
+from . import auto_answer, profile_data, question_matcher
 from .answer_aliases import canonicalize
 from .browser import pause
 from .db import Store
@@ -304,15 +304,41 @@ def _get_answer(
     return _await_answer(question, read_page, options=options, page=page)
 
 
+_REQUIRED_JS = """el => {
+  const req = '[required],[aria-required="true"]';
+  if (el.matches(req) || el.querySelector(req)) return true;
+  // Label text sitting just before the field's wrapper: "Question*"
+  const prev = el.previousElementSibling;
+  return !!(prev && /\\*\\s*$/.test((prev.innerText || '').trim()));
+}"""
+
+
+def _is_required(container, question: str) -> bool:
+    """True if the form marks this question mandatory (a '*' or required attr).
+    Errs on 'required' when it can't tell, so a field is never skipped by mistake."""
+    if re.search(r"\(optional\)", question, re.I):
+        return False
+    if question.strip().endswith("*"):
+        return True
+    try:
+        return bool(container.evaluate(_REQUIRED_JS, timeout=1500))
+    except Exception:
+        return True
+
+
 def _fill_field(
     _unused_page, container, question: str, store: Store,
-    job_id: int | None = None, unattended: bool = False,
+    job_id: int | None = None, unattended: bool = False, required_only: bool = True,
 ) -> bool:
     """Fill one form element. Returns True if it was handled."""
     # LinkedIn's work-history / education blocks (from the resume parse) have
     # generic labels like "Description"; their prefilled text is not an
     # answer to reuse anywhere else. Leave them to LinkedIn / the user.
     if question.strip().rstrip("*").strip().lower() in ("description",):
+        return True
+    # User's instruction (2026-10-20): leave optional fields (no '*') empty.
+    if required_only and not _is_required(container, question):
+        print(f"    Optional, skipped: \"{question[:70]}\"")
         return True
     # Common questions (phone, email, expected salary, years of experience,
     # etc.) get looked up under a canonical key so an answer given once is
@@ -398,7 +424,9 @@ def _fill_field(
             store.conn.commit()
             return True
         answer, source = _get_answer(
-            question, lambda: text_in.input_value(timeout=2000),
+            # Only once the user has left the box -- a pause mid-typing isn't an answer.
+            question, lambda: "" if text_in.evaluate("e => e === document.activeElement", timeout=2000)
+            else text_in.input_value(timeout=2000),
             store, job_id, unattended, "text", page=container.page,
         )
         if not answer:
@@ -468,11 +496,7 @@ def _fill_field(
         # NOT <legend>, which is the question itself and would otherwise
         # get counted as a phantom first "option", shifting every real
         # option's index by one and corrupting the whole mapping.
-        labels = container.locator("label").all_inner_texts()
-        if not any(t.strip() for t in labels):
-            # Newer markup: the <label> is empty and the option text lives in
-            # the [role="radio"] wrapper around each input.
-            labels = container.locator("[role='radio']").all_inner_texts()
+        labels = _radio_labels(container, radios)
         if cached:
             for i in range(radios.count()):
                 lbl = labels[i] if i < len(labels) else ""
@@ -509,14 +533,54 @@ def _fill_field(
     return True  # unknown widget type -- don't block the whole form on it
 
 
+_RADIO_OPTION_TEXT_JS = """e => {
+  // Nov 2026 modal: <input type=radio aria-label=QUESTION> + empty <label>,
+  // option text in a sibling <p>. Walk up to the smallest ancestor that holds
+  // only this one radio and has text.
+  let x = e.parentElement;
+  for (let i = 0; i < 5 && x; i++, x = x.parentElement) {
+    if (x.querySelectorAll('input[type=radio]').length > 1) break;
+    const t = (x.innerText || '').trim();
+    if (t) return t;
+  }
+  return '';
+}"""
+
+
+def _radio_labels(container, radios) -> list[str]:
+    """Option text for each radio, in order, across the three markups seen."""
+    labels = container.locator("label").all_inner_texts()
+    if any(t.strip() for t in labels) and len(labels) >= radios.count():
+        return labels
+    wrapped = container.locator("[role='radio']").all_inner_texts()
+    if any(t.strip() for t in wrapped):
+        return wrapped
+    out = []
+    for i in range(radios.count()):
+        try:
+            out.append(radios.nth(i).evaluate(_RADIO_OPTION_TEXT_JS) or "")
+        except Exception:
+            out.append("")
+    return out
+
+
 def _pick_radio(container, radios, i: int) -> None:
     """Select the i-th radio option. Newer markup hides the <input> behind a
     clickable [role="radio"] wrapper, so click that when it's there."""
     wrappers = container.locator("[role='radio']")
     if wrappers.count() > i:
         wrappers.nth(i).click(timeout=3000)
-    else:
-        radios.nth(i).check(force=True)
+        return
+    radio = radios.nth(i)
+    try:
+        radio.check(force=True, timeout=3000)
+    except Exception:
+        pass
+    if not radio.is_checked():
+        # hidden input: click its (empty, styled) <label for=id>
+        rid = radio.get_attribute("id")
+        if rid:
+            container.locator(f"label[for='{rid}']").first.click(force=True, timeout=3000)
 
 
 def _modal_root(page: Page):
@@ -684,10 +748,12 @@ def _iterate_questions(root):
         try:
             if not fs.is_visible():
                 continue
-            question = (fs.locator("[role='radio']").first.get_attribute("aria-label", timeout=500) or "").strip()
+            question = (fs.locator("[role='radio'], input[type='radio']").first
+                        .get_attribute("aria-label", timeout=500) or "").strip()
         except Exception:
             continue
-        if re.search(r"\.(pdf|docx?|rtf|txt)$", question, re.I):
+        if re.search(r"\.(pdf|docx?|rtf|txt)$", question, re.I) or \
+                fs.locator("#easyApplyUploadedResumeRef").count():
             continue  # the resume picker: a radio group of file names, not a question
         if question and question not in seen_text and not _is_site_chrome(question, fs):
             seen_text.add(question)
@@ -710,7 +776,8 @@ def _iterate_questions(root):
     return results
 
 
-def _handle_step(root, store: Store, job_id: int | None = None, unattended: bool = False) -> None:
+def _handle_step(root, store: Store, job_id: int | None = None, unattended: bool = False,
+                 required_only: bool = True) -> None:
     """Fill every visible question on the current modal step.
 
     _NeedsReview is deliberately NOT caught here -- it must propagate all
@@ -721,7 +788,7 @@ def _handle_step(root, store: Store, job_id: int | None = None, unattended: bool
     for question, container in _iterate_questions(root):
         _note(f"handling question '{question[:60]}'")
         try:
-            _fill_field(root, container, question, store, job_id, unattended)
+            _fill_field(root, container, question, store, job_id, unattended, required_only)
             _note("  handled")
         except _NeedsReview:
             raise
@@ -743,9 +810,7 @@ def _widget_value(container) -> tuple[str, str]:
             ) or "").strip()
         radios = container.locator(", ".join(S["radio_input"]))
         if radios.count():
-            labels = container.locator("label").all_inner_texts()
-            if not any(t.strip() for t in labels):
-                labels = container.locator("[role='radio']").all_inner_texts()
+            labels = _radio_labels(container, radios)
             for i in range(radios.count()):
                 if radios.nth(i).is_checked(timeout=1500):
                     return "radio", (labels[i] if i < len(labels) else "").strip()
@@ -806,7 +871,8 @@ def _card_selected(card) -> bool:
     the <input type=radio> inside it."""
     try:
         return bool(card.evaluate(
-            "e => e.getAttribute('aria-checked') === 'true' || !!e.querySelector('input:checked')"
+            "e => e.getAttribute('aria-checked') === 'true' || e.checked === true"
+            " || !!e.querySelector('input:checked')"
         ))
     except Exception:
         return False
@@ -873,6 +939,24 @@ def _select_saved_resume(page: Page, name: str) -> str:
     show_more = page.locator("button:has-text('Show more resumes')")
     for _ in range(4):
         try:
+            if wanted.count() and not wanted.first.is_visible():
+                # Nov 2026 modal: the <input type=radio aria-label=<file>> is
+                # visually hidden; the clickable card is a sibling
+                # role=button named "PDF <file> <date>".
+                radio = wanted.first
+                if _card_selected(radio):
+                    return "selected"
+                card_btn = page.get_by_role(
+                    "button", name=re.compile(r"(^|\s)" + re.escape(name) + r"(\s|$)")
+                ).first
+                if card_btn.count():
+                    card_btn.scroll_into_view_if_needed(timeout=3000)
+                    card_btn.click(timeout=3000)
+                    pause(0.5, 1)
+                else:
+                    radio.check(force=True, timeout=3000)
+                    pause(0.5, 1)
+                return "selected" if _card_selected(radio) else "unverified"
             if wanted.count() and wanted.first.is_visible():
                 card = wanted.first
                 card.scroll_into_view_if_needed(timeout=3000)
@@ -932,6 +1016,97 @@ def apply_to_job(
                 page.remove_listener(name, h)
             except Exception:
                 pass
+
+
+# Employment dates, keyed by a lowercase fragment of the company name LinkedIn
+# prefills: (from_month, from_year, to_month, to_year); to = None means "I
+# currently work here". From config.yaml profile.work_history (see profile_data).
+WORK_HISTORY = profile_data.work_history()
+_MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"]
+
+
+_WORK_HISTORY_JS = r"""
+root => {
+  const clean = t => (t || '').replace(/\s+/g, ' ').trim();
+  const labelOf = i => {
+    if (i.getAttribute('aria-label')) return clean(i.getAttribute('aria-label'));
+    if (i.id) { const l = root.ownerDocument.querySelector(`label[for="${CSS.escape(i.id)}"]`); if (l) return clean(l.innerText); }
+    const w = i.closest('label'); if (w) return clean(w.innerText);
+    const p = i.parentElement && i.parentElement.previousElementSibling;
+    return p ? clean(p.innerText) : '';
+  };
+  const isCompany = i => /^company\*?$/i.test(labelOf(i));
+  const seen = new Map();
+  let n = 0;
+  for (const m of root.querySelectorAll('select')) {
+    if (![...m.options].some(o => /january/i.test(o.text))) continue;
+    let a = m.parentElement, entry = null;
+    while (a && a !== root.parentElement) {
+      if ([...a.querySelectorAll('input')].some(isCompany)) { entry = a; break; }
+      a = a.parentElement;
+    }
+    if (!entry || seen.has(entry)) continue;
+    const id = 'w' + (n++);
+    const sels = [...entry.querySelectorAll('select')].filter(s =>
+      [...s.options].some(o => /january|^\s*(19|20)\d\d\s*$/i.test(o.text)));
+    sels.forEach((s, j) => s.setAttribute('data-jbwh', `${id}-s${j}`));
+    const cur = [...entry.querySelectorAll('input[type=checkbox]')].find(c => /currently work/i.test(labelOf(c)));
+    if (cur) cur.setAttribute('data-jbwh', `${id}-cur`);
+    const comp = [...entry.querySelectorAll('input')].find(isCompany);
+    seen.set(entry, {company: comp ? comp.value : '', selects: sels.map((_, j) => `${id}-s${j}`),
+                     current: cur ? `${id}-cur` : null});
+  }
+  return [...seen.values()];
+}
+"""
+
+
+def _fill_work_history(root) -> None:
+    """LinkedIn's work-experience step prefills title / company / city from the
+    resume but leaves the From / To month+year dropdowns empty, and they're
+    required. Fill them for the companies in WORK_HISTORY; leave others alone.
+
+    Anchored on the month dropdowns (options include 'January'), each grouped
+    with the nearest enclosing element that also holds a 'Company' input: the
+    first version matched <label>Company</label> by XPath and found nothing on
+    the live page (2026-10-24, Dr. Reddy's)."""
+    page = root.page
+    try:
+        entries = root.evaluate(_WORK_HISTORY_JS)
+        dialog = page.locator("[role=dialog]").first
+        if not entries and dialog.count():
+            entries = dialog.evaluate(_WORK_HISTORY_JS)  # root may be a sub-panel of the modal
+    except Exception as e:
+        print(f"    Work history: couldn't read the entries ({str(e)[:60]})")
+        return
+    for entry in entries:
+        company = (entry["company"] or "").lower()
+        dates = next((d for key, d in WORK_HISTORY.items() if key in company), None)
+        if not dates:
+            print(f"    Work history: no dates on file for \"{company[:40]}\" -- leaving it to you.")
+            continue
+        fm, fy, tm, ty = dates
+        if entry["current"]:
+            try:
+                current = page.locator(f'[data-jbwh="{entry["current"]}"]')
+                if (tm is None) != current.is_checked(timeout=1000):
+                    current.click(force=True, timeout=3000)  # label-wrapped box: click toggles it
+                    pause(0.5, 0.8)
+            except Exception:
+                pass
+        selects = page.locator(", ".join(f'[data-jbwh="{s}"]' for s in entry["selects"]))
+        wanted = [_MONTHS[fm - 1], str(fy)] + ([_MONTHS[tm - 1], str(ty)] if tm else [])
+        for j, label in enumerate(wanted):
+            if j >= selects.count():
+                break
+            try:
+                if selects.nth(j).is_visible(timeout=1000):
+                    selects.nth(j).select_option(label=label, timeout=3000)
+            except Exception as e:
+                print(f"    Work history: couldn't set {label} for \"{company[:30]}\": {str(e)[:60]}")
+        print(f"    Work history: {company[:30]} -> {' '.join(wanted[:2])} to "
+              f"{' '.join(wanted[2:]) if tm else 'present'}")
 
 
 def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_name: str | None,
@@ -1054,9 +1229,20 @@ def _apply_to_job_impl(page: Page, store: Store, job, auto_submit: bool, resume_
             _handle_step(root, store, job["id"], unattended)
         except _NeedsReview:
             return "needs_review"
+        _fill_work_history(root)
         pause(0.6, 1.4)
 
         err = _visible_in(root, S["error_feedback"]) or _visible(page, S["error_feedback"])
+        if err:
+            # A field we took for optional may be required after all (no '*'
+            # or required attribute in the markup) -- fill everything once.
+            print("  Validation error -- filling the fields skipped as optional, then re-checking.")
+            try:
+                _handle_step(root, store, job["id"], unattended, required_only=False)
+            except _NeedsReview:
+                return "needs_review"
+            pause(0.6, 1.2)
+            err = _visible_in(root, S["error_feedback"]) or _visible(page, S["error_feedback"])
         if err:
             err_text = err.inner_text()[:200]
             print(f"  LinkedIn flagged a validation error: {err_text}")

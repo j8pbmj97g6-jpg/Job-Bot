@@ -45,7 +45,7 @@ with sync_playwright() as p:
 
     # 1) Unknown text question, unattended=True -- must return almost
     #    instantly (not wait up to 900s), raise _NeedsReview, and log it.
-    pg = page_with(b, f'<div id="w"><input id="t" type="text" aria-label="{QT}"></div>')
+    pg = page_with(b, f'<div id="w"><input id="t" type="text" aria-label="{QT}" required></div>')
     t0 = time.time()
     raised = False
     try:
@@ -66,7 +66,7 @@ with sync_playwright() as p:
     # 2) Same question again, unattended=True, but NOW it has a cached
     #    answer -- must be answered normally, NOT skipped/logged again.
     store.put_answer(QT, "5", "text", display_question=QT)
-    pg2 = page_with(b, f'<div id="w"><input id="t" type="text" aria-label="{QT}"></div>')
+    pg2 = page_with(b, f'<div id="w"><input id="t" type="text" aria-label="{QT}" required></div>')
     r2 = A._fill_field(None, pg2.locator("#w"), QT, store, JOB_ID, True)
     val2 = pg2.locator("#t").input_value()
     check("cached answer used even in unattended mode (not skipped)",
@@ -78,7 +78,7 @@ with sync_playwright() as p:
     QT2 = "Another brand-new unanswerable question?"
     pg3 = page_with(
         b,
-        f'<div><label for="t2">{QT2}</label><input id="t2" type="text" aria-label="{QT2}"></div>',
+        f'<div><label for="t2">{QT2}</label><input id="t2" type="text" aria-label="{QT2}" required></div>',
     )
     propagated = False
     try:
@@ -90,7 +90,7 @@ with sync_playwright() as p:
     # 4) Unattended=False (default) must behave exactly as before -- this is
     #    a regression guard, not exercising the new code path at all.
     QT3 = "Yet another never-seen question?"
-    pg4 = page_with(b, f'<div id="w"><input id="t3" type="text" aria-label="{QT3}"></div>'
+    pg4 = page_with(b, f'<div id="w"><input id="t3" type="text" aria-label="{QT3}" required></div>'
                         "<script>setTimeout(()=>{document.getElementById('t3').value='answered'},1500)</script>")
     r4 = A._fill_field(None, pg4.locator("#w"), QT3, store, JOB_ID, False)
     check("unattended=False still waits and accepts a browser answer (unchanged default behavior)",

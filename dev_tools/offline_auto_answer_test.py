@@ -3,7 +3,11 @@ questions. Pure function -- no browser."""
 import sys
 
 sys.path.insert(0, "/Users/rooney/Documents/jobbot")
+from jobbot import auto_answer
 from jobbot.auto_answer import guess
+
+# Test employers, independent of the real config.yaml.
+auto_answer.OWN_EMPLOYERS = ["globex", "initech", "umbrella"]
 
 YN = ["Yes", "No"]
 CASES = [
@@ -37,7 +41,7 @@ CASES = [
     ("What is your total experince in Product Management and the Product Owner role?", "text", None, "10"),
     ("What is your total experince in Enterprise SAAS?", "text", None, "10"),
     ("Relevant experiance in Jira", "text", None, "10"),
-    ("As this role is urgent , can you join next day if you get selected?", "radio", YN, None),
+    ("As this role is urgent , can you join next day if you get selected?", "radio", YN, "Yes"),
     ("Pl note you should have overall 10 + yrs experience for current ongoing project. Do you?", "radio", YN, "Yes"),
     ("Veteran status", "select", ["Select an option",
      "I identify as one or more of the classifications of protected veteran listed above",
@@ -54,6 +58,13 @@ CASES = [
     ("Gender", "select", ["Select", "Male", "Female", "Prefer not to say"], "Prefer not to say"),
     ("Gender", "select", ["Select", "Male", "Female"], None),
     ("Why do you want to join us?", "text", None, None),
+    ("Have you ever worked at Applied Materials as a regular employee, contingent worker, intern?", "radio", YN, "No"),
+    ("Are you presently employed by any company within the Booking Holdings group?", "radio", YN, "No"),
+    ("Are you comfortable working from the Visa Bangalore office?", "radio", YN, "Yes"),
+    ("Have you ever worked for Initech Technologies?", "radio", YN, "Yes"),
+    ("Have you worked with Jira?", "radio", YN, "Yes"),
+    ("Describe a product decision you made that turned out wrong. How did you find out, and what did you change?", "text", None, None),
+    ("How did you hear about this job?*", "text", None, "LinkedIn"),
     ("On a scale of 1-10, rate your SQL skills", "text", None, "9"),
 ]
 

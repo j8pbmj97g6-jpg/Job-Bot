@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright
 
 from jobbot import apply_linkedin as A
 
-NAME = "Rohit Prasad.pdf"
+NAME = "Alex Doe.pdf"
 CSS = "<style>input[type=radio]{position:absolute;opacity:0;width:0;height:0}</style>"
 
 

@@ -3,6 +3,10 @@
 database: jobs.db
 profile_dir: ~/.jobbot/chrome-profile   # Chrome profile; log in here once, by hand
 
+# Status text after each scheduled run (jobbot notify), via the Mac's Messages app.
+notify:
+  phone: "+910000000000"
+
 # Pacing. These exist to keep you under the radar -- raising them is the
 # fastest way to get an account restricted.
 limits:
@@ -45,7 +49,19 @@ profile:
   # Jobs scoring >= this are marked 'queued' -- ready for auto-apply later.
   # Below this, jobs are marked 'scored' and wait for your manual review.
   # Start high (80+) and lower it once you trust the scoring on real results.
+  # apply only to jobs whose title contains one of these (empty list = no filter)
+  title_keywords: ["Business Analyst", "Business Architect", "Business Systems Analyst",
+                   "Business System Analyst", "Product Owner", "Product Manager", "BSA"]
   auto_apply_threshold: 80
+
+  # Employment dates for work-history form fields (match = lowercase fragment of the
+  # company name; no 'to' = current job).
+  work_history:
+    - match: globex
+      from: 01/2022
+    - match: initech
+      from: 11/2016
+      to: 12/2021
 
   must_have: []                # e.g. ["product management", "fintech"]
   deal_breakers: ["night shift", "unpaid", "commission only"]
